@@ -270,3 +270,17 @@ begin
   on conflict (user_id, name) do nothing;
 end;
 $$;
+
+-- Permissões explícitas para roles do Supabase (evita erro 42501 quando tabelas são criadas via SQL Editor)
+grant usage on schema public to authenticated, anon;
+grant select, insert, update, delete on table
+  public.categories,
+  public.payment_methods,
+  public.cards,
+  public.category_rules,
+  public.import_batches,
+  public.recurring_rules,
+  public.transactions
+to authenticated;
+grant execute on function public.generate_recurring_occurrences(int) to authenticated;
+grant execute on function public.seed_initial_catalogs() to authenticated;

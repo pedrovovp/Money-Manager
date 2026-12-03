@@ -298,25 +298,35 @@ export default function App() {
   ) => {
     const { data: batch, error: batchError } = await supabase
       .from('import_batches')
-      .insert({
-        user_id: userId,
-        bank: parsed.bank,
-        document_type: parsed.documentType,
-        file_name: fileName,
-        file_hash: fileHash,
-        statement_ref: parsed.statementRef,
-        declared_total_cents: parsed.declaredTotalCents,
-        parsed_total_cents: parsed.parsedTotalCents,
-        status: 'confirmed'
-      })
+      .upsert(
+        {
+          user_id: userId,
+          bank: parsed.bank,
+          document_type: parsed.documentType,
+          file_name: fileName,
+          file_hash: fileHash,
+          statement_ref: parsed.statementRef,
+          declared_total_cents: parsed.declaredTotalCents,
+          parsed_total_cents: parsed.parsedTotalCents,
+          status: 'confirmed'
+        },
+        { onConflict: 'user_id,file_hash' }
+      )
       .select('id')
       .single();
 
-    if (batchError) throw batchError;
+    if (batchError) {
+      if (batchError.code === '42501') {
+        throw new Error(
+          'Permissão negada na tabela import_batches (erro 42501). Execute o script de permissões GRANT no SQL Editor do Supabase.'
+        );
+      }
+      throw batchError;
+    }
 
     for (const item of editedItems) {
       if (item.matchedPredictedId) {
-        await supabase
+        const { error: updErr } = await supabase
           .from('transactions')
           .update({
             status: 'realizado',
@@ -327,29 +337,34 @@ export default function App() {
             is_modified: true
           })
           .eq('id', item.matchedPredictedId);
+        if (updErr) throw updErr;
       } else {
-        await supabase.from('transactions').insert({
-          user_id: userId,
-          date: item.date,
-          type: item.type,
-          category_id: item.categoryId,
-          description: item.description,
-          payment_method_id: item.paymentMethodId,
-          amount_cents: item.amountCents,
-          status: item.status,
-          kind: item.kind,
-          is_refund: item.isRefund,
-          source: 'import',
-          card_final: item.cardFinal,
-          statement_ref: item.statementRef,
-          installment_current: item.installmentCurrent,
-          installment_total: item.installmentTotal,
-          original_purchase_date: item.originalPurchaseDate,
-          authorization_code: item.authorizationCode,
-          external_key: item.externalKey,
-          import_batch_id: batch.id,
-          is_modified: false
-        });
+        const { error: insErr } = await supabase.from('transactions').upsert(
+          {
+            user_id: userId,
+            date: item.date,
+            type: item.type,
+            category_id: item.categoryId,
+            description: item.description,
+            payment_method_id: item.paymentMethodId,
+            amount_cents: item.amountCents,
+            status: item.status,
+            kind: item.kind,
+            is_refund: item.isRefund,
+            source: 'import',
+            card_final: item.cardFinal,
+            statement_ref: item.statementRef,
+            installment_current: item.installmentCurrent,
+            installment_total: item.installmentTotal,
+            original_purchase_date: item.originalPurchaseDate,
+            authorization_code: item.authorizationCode,
+            external_key: item.externalKey,
+            import_batch_id: batch.id,
+            is_modified: false
+          },
+          { onConflict: 'user_id,external_key', ignoreDuplicates: true }
+        );
+        if (insErr) throw insErr;
       }
     }
 

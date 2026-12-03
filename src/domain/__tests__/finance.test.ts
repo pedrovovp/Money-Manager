@@ -406,3 +406,112 @@ describe('BtgExtratoPdfParser & CategoryMatcher', () => {
     expect(byDesc('Fatura do cartão BTG Pactual')?.categoryId).toBeNull();
   });
 });
+
+async function encryptAesEcbNoPad(keyBytes: Uint8Array, plain: Uint8Array): Promise<Uint8Array> {
+  const key = await globalThis.crypto.subtle.importKey('raw', new Uint8Array(keyBytes), { name: 'AES-CBC' }, false, ['encrypt']);
+  const zeroIv = new Uint8Array(16);
+  const out = new Uint8Array(plain.length);
+  for (let off = 0; off < plain.length; off += 16) {
+    const enc = new Uint8Array(
+      await globalThis.crypto.subtle.encrypt({ name: 'AES-CBC', iv: zeroIv }, key, new Uint8Array(plain.subarray(off, off + 16)))
+    );
+    out.set(enc.subarray(0, 16), off);
+  }
+  return out;
+}
+
+async function encryptXlsxStandard42ForTest(plainXlsx: Uint8Array, password: string): Promise<ArrayBuffer> {
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const verifier = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const verifierHash = await sha1(verifier);
+  const paddedVerifierHash = concatU8(verifierHash, new Uint8Array(12)); // 32 bytes
+
+  const pwBytes = new Uint8Array(password.length * 2);
+  for (let i = 0; i < password.length; i++) {
+    const code = password.charCodeAt(i);
+    pwBytes[i * 2] = code & 0xff;
+    pwBytes[i * 2 + 1] = (code >> 8) & 0xff;
+  }
+
+  let h = await sha1(concatU8(salt, pwBytes));
+  const iter = new Uint8Array(4);
+  const iterView = new DataView(iter.buffer);
+  for (let i = 0; i < 50000; i++) {
+    iterView.setUint32(0, i, true);
+    h = await sha1(concatU8(iter, h));
+  }
+
+  const block0 = await sha1(concatU8(h, new Uint8Array(4)));
+  const b1 = new Uint8Array(64).fill(0x36);
+  const b2 = new Uint8Array(64).fill(0x5c);
+  for (let i = 0; i < block0.length; i++) {
+    b1[i] ^= block0[i]!;
+    b2[i] ^= block0[i]!;
+  }
+  const derivedKey = concatU8(await sha1(b1), await sha1(b2)).subarray(0, 16);
+
+  const encVerifier = await encryptAesEcbNoPad(derivedKey, verifier);
+  const encVerifierHash = await encryptAesEcbNoPad(derivedKey, paddedVerifierHash);
+
+  // Header: 32 bytes fixed EncryptionHeader + 2 bytes UTF-16LE null terminator = 34 bytes
+  const header = new Uint8Array(34);
+  const hView = new DataView(header.buffer);
+  hView.setUint32(0, 0x24, true); // fCryptoAPI | fAES
+  hView.setUint32(8, 0x660e, true); // CALG_AES_128
+  hView.setUint32(12, 0x8004, true); // CALG_SHA1
+  hView.setUint32(16, 128, true); // keySize = 128 bits
+  hView.setUint32(20, 0x18, true); // PROV_RSA_AES
+
+  const verMeta = new Uint8Array(4);
+  new DataView(verMeta.buffer).setUint32(0, 16, true);
+  const verHashLen = new Uint8Array(4);
+  new DataView(verHashLen.buffer).setUint32(0, 20, true);
+
+  const prefix = new Uint8Array(12);
+  const pView = new DataView(prefix.buffer);
+  pView.setUint16(0, 4, true); // versionMajor = 4
+  pView.setUint16(2, 2, true); // versionMinor = 2 (Standard Encryption)
+  pView.setUint32(4, 0x24, true); // flags
+  pView.setUint32(8, header.length, true); // headerSize
+
+  const encInfoBuf = concatU8(prefix, header, verMeta, salt, encVerifier, verHashLen, encVerifierHash);
+
+  const sizeHdr = new Uint8Array(8);
+  new DataView(sizeHdr.buffer).setUint32(0, plainXlsx.length, true);
+  const rem = plainXlsx.length % 16;
+  const paddedPlain = rem === 0 ? plainXlsx : concatU8(plainXlsx, new Uint8Array(16 - rem));
+  const encPkgBuf = concatU8(sizeHdr, await encryptAesEcbNoPad(derivedKey, paddedPlain));
+
+  const cfb = CFB.utils.cfb_new();
+  CFB.utils.cfb_add(cfb, '/EncryptionInfo', encInfoBuf);
+  CFB.utils.cfb_add(cfb, '/EncryptedPackage', encPkgBuf);
+  const out = CFB.write(cfb, { type: 'array' }) as Uint8Array;
+  return new Uint8Array(out).buffer;
+}
+
+describe('XlsxDecryptor Standard Encryption (4.2 - BTG)', () => {
+  it('descriptografa planilha protegida com criptografia Standard 4.2 (BTG Pactual)', async () => {
+    const aoa = [
+      [null, 'Fatura Cartão de Crédito', 'Dezembro/2026'],
+      [null, 'Total da Fatura', 220.0],
+      [null, 'Total de compras e despesas', null, null, 220.0],
+      [null, 'Data', 'Descrição', null, 'Valor', 'Tipo de compra'],
+      [null, '2026-11-12', 'Restaurante BTG', null, 220.0, 'Compra à vista']
+    ];
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Fatura');
+    const plainAb = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+    const encryptedAb = await encryptXlsxStandard42ForTest(new Uint8Array(plainAb), '123456');
+
+    expect(isEncryptedXlsx(encryptedAb)).toBe(true);
+    await expect(decryptXlsx(encryptedAb, '999999')).rejects.toThrow(XlsxPasswordError);
+
+    const decryptedAb = await decryptXlsx(encryptedAb, '123456');
+    const useCase = new ImportStatementUseCase([new BtgFaturaXlsxParser()]);
+    const parsed = useCase.detectAndParse('Fatura_BTG.xlsx', decryptedAb, [], [], 'pm-card');
+    expect(parsed.statementRef).toBe('2026-12');
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0]?.description).toBe('Restaurante BTG');
+    expect(parsed.items[0]?.amountCents).toBe(22000);
+  });
+});

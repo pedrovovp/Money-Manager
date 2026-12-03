@@ -76,8 +76,8 @@ function utf16leBytes(str: string): Uint8Array {
 }
 
 /**
- * Synchronous pure-JS SHA-1 so 100k ECMA-376 spinCount iterations finish in ~20ms
- * in both browser and Node without 100k async WebCrypto IPC round-trips.
+ * Synchronous pure-JS SHA-1 so 50k-100k ECMA-376 spinCount iterations finish in ~20ms
+ * in both browser and Node without async WebCrypto IPC round-trips.
  */
 function sha1Sync(data: Uint8Array): Uint8Array {
   const ml = data.length * 8;
@@ -216,9 +216,153 @@ async function aesCbcDecryptNoPad(
   return new Uint8Array(decrypted).subarray(0, ciphertext.length);
 }
 
+/**
+ * AES-ECB decryption without padding built on top of WebCrypto AES-CBC (IV = 0 per 16-byte block),
+ * required by ECMA-376 Standard Encryption (versions 2.2, 3.2, 4.2).
+ */
+async function aesEcbDecryptNoPad(
+  keyBytes: Uint8Array,
+  ciphertext: Uint8Array
+): Promise<Uint8Array> {
+  if (ciphertext.length === 0) return new Uint8Array(0);
+  if (ciphertext.length % 16 !== 0) {
+    throw new Error('Bloco criptografado AES-ECB inválido (não múltiplo de 16 bytes).');
+  }
+
+  const keyCopy = new Uint8Array(keyBytes);
+  const cryptoKey = await globalThis.crypto.subtle.importKey(
+    'raw',
+    keyCopy,
+    { name: 'AES-CBC' },
+    false,
+    ['encrypt', 'decrypt']
+  );
+
+  const zeroIv = new Uint8Array(16);
+  const fullPadPlain = new Uint8Array(16).fill(16);
+  const out = new Uint8Array(ciphertext.length);
+
+  for (let offset = 0; offset < ciphertext.length; offset += 16) {
+    const block = ciphertext.subarray(offset, offset + 16);
+    const encPad = new Uint8Array(
+      await globalThis.crypto.subtle.encrypt(
+        { name: 'AES-CBC', iv: new Uint8Array(block) },
+        cryptoKey,
+        fullPadPlain
+      )
+    ).subarray(0, 16);
+
+    const paddedBlock = concatBytes(block, encPad);
+    const dec = await globalThis.crypto.subtle.decrypt(
+      { name: 'AES-CBC', iv: zeroIv },
+      cryptoKey,
+      new Uint8Array(paddedBlock)
+    );
+    out.set(new Uint8Array(dec).subarray(0, 16), offset);
+  }
+
+  return out;
+}
+
+/**
+ * ECMA-376 Standard Encryption (versions 2.2, 3.2, 4.2 — used by BTG Pactual XLSX statements).
+ */
+async function decryptStandardXlsx(
+  encInfoBytes: Uint8Array,
+  pkgBytes: Uint8Array,
+  password: string
+): Promise<ArrayBuffer> {
+  const view = new DataView(
+    encInfoBytes.buffer,
+    encInfoBytes.byteOffset,
+    encInfoBytes.byteLength
+  );
+
+  // Offset 0..3: versionMajor/versionMinor, 4..7: flags, 8..11: headerSize
+  const headerSize = view.getUint32(8, true);
+  const headerStart = 12;
+  const headerEnd = headerStart + headerSize;
+  if (headerEnd > encInfoBytes.length) {
+    throw new Error('Cabeçalho EncryptionInfo inválido na planilha Standard Encryption.');
+  }
+
+  const algId = view.getUint32(headerStart + 8, true); // 0x660E=AES-128, 0x660F=AES-192, 0x6610=AES-256
+  const algIdHash = view.getUint32(headerStart + 12, true); // 0x8004=SHA-1
+  const keySizeBits = view.getUint32(headerStart + 16, true) || 128;
+
+  if (algId !== 0 && algId !== 0x660e && algId !== 0x660f && algId !== 0x6610) {
+    throw new Error(`Algoritmo de cifra Standard Encryption não suportado: 0x${algId.toString(16)}.`);
+  }
+  if (algIdHash !== 0 && algIdHash !== 0x8004) {
+    throw new Error(`Algoritmo de hash Standard Encryption não suportado: 0x${algIdHash.toString(16)}.`);
+  }
+
+  // EncryptionVerifier inicia imediatamente após EncryptionHeader
+  const verOffset = headerEnd;
+  const saltSize = view.getUint32(verOffset, true);
+  const salt = encInfoBytes.subarray(verOffset + 4, verOffset + 4 + saltSize);
+  const encryptedVerifier = encInfoBytes.subarray(
+    verOffset + 4 + saltSize,
+    verOffset + 4 + saltSize + 16
+  );
+  const verifierHashSize = view.getUint32(verOffset + 4 + saltSize + 16, true);
+  const encVerifierHashOffset = verOffset + 4 + saltSize + 20;
+  // AES block size is 16 bytes; SHA-1 verifier hash is padded to 32 bytes
+  const encVerifierHashLen = Math.ceil((verifierHashSize || 20) / 16) * 16;
+  const encryptedVerifierHash = encInfoBytes.subarray(
+    encVerifierHashOffset,
+    encVerifierHashOffset + encVerifierHashLen
+  );
+
+  // Key derivation per ECMA-376 Section 2.3.4.7
+  const pwBytes = utf16leBytes(password);
+  let h = sha1Sync(concatBytes(salt, pwBytes));
+
+  const iterBuf = new Uint8Array(4 + h.length);
+  const iterView = new DataView(iterBuf.buffer);
+  for (let i = 0; i < 50000; i++) {
+    iterView.setUint32(0, i, true);
+    iterBuf.set(h, 4);
+    h = sha1Sync(iterBuf);
+  }
+
+  // Block 0 key derivation
+  const block0Hash = sha1Sync(concatBytes(h, uint32LE(0)));
+  const buf1 = new Uint8Array(64).fill(0x36);
+  const buf2 = new Uint8Array(64).fill(0x5c);
+  for (let i = 0; i < block0Hash.length; i++) {
+    buf1[i] ^= block0Hash[i]!;
+    buf2[i] ^= block0Hash[i]!;
+  }
+  const x1 = sha1Sync(buf1);
+  const x2 = sha1Sync(buf2);
+  const x3 = concatBytes(x1, x2);
+  const keyLen = keySizeBits / 8;
+  const derivedKey = x3.subarray(0, keyLen);
+
+  // Verify password
+  const decryptedVerifier = await aesEcbDecryptNoPad(derivedKey, encryptedVerifier);
+  const decryptedVerifierHash = await aesEcbDecryptNoPad(derivedKey, encryptedVerifierHash);
+  const expectedHash = sha1Sync(decryptedVerifier);
+
+  if (!bytesEqual(expectedHash, decryptedVerifierHash, verifierHashSize || 20)) {
+    throw new XlsxPasswordError('Senha incorreta para abrir a planilha.');
+  }
+
+  // Decrypt EncryptedPackage stream (8-byte LE size prefix + AES-ECB blocks)
+  const pkgView = new DataView(pkgBytes.buffer, pkgBytes.byteOffset, pkgBytes.byteLength);
+  const lowSize = pkgView.getUint32(0, true);
+  const highSize = pkgView.getUint32(4, true);
+  const totalSize = lowSize + highSize * 0x100000000;
+
+  const encryptedStream = pkgBytes.subarray(8);
+  const decryptedStream = await aesEcbDecryptNoPad(derivedKey, encryptedStream);
+  return decryptedStream.slice(0, totalSize).buffer;
+}
+
 function getXmlTagAttrs(xml: string, tagName: string): Record<string, string> {
-  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const tagMatch = new RegExp(`<${escaped}\\b([^>]*)/?>`).exec(xml);
+  const escaped = tagName.replace(/[.*+?^${}()|[\]\]/g, '\$&');
+  const tagMatch = new RegExp(`<${escaped}\b([^>]*)/?>`).exec(xml);
   if (!tagMatch?.[1]) {
     throw new Error(`Metadados de criptografia ausentes (<${tagName}>).`);
   }
@@ -278,7 +422,7 @@ export function isEncryptedXlsx(buffer: ArrayBuffer): boolean {
 }
 
 /**
- * Decrypts an ECMA-376 Agile-encrypted XLSX file 100% client-side using WebCrypto.
+ * Decrypts ECMA-376 Standard (2.2/3.2/4.2) and Agile (4.4) encrypted XLSX files 100% client-side.
  * Throws XlsxPasswordError when the password does not match.
  */
 export async function decryptXlsx(buffer: ArrayBuffer, password: string): Promise<ArrayBuffer> {
@@ -292,10 +436,17 @@ export async function decryptXlsx(buffer: ArrayBuffer, password: string): Promis
   }
 
   const encInfoBytes = new Uint8Array(encInfoEntry.content);
+  const pkgBytes = new Uint8Array(encPkgEntry.content);
   const encInfoView = new DataView(encInfoBytes.buffer, encInfoBytes.byteOffset, encInfoBytes.byteLength);
   const versionMajor = encInfoView.getUint16(0, true);
   const versionMinor = encInfoView.getUint16(2, true);
 
+  // Standard Encryption (versions 2.2, 3.2, 4.2 — used by BTG Pactual XLSX statements)
+  if ((versionMajor === 2 || versionMajor === 3 || versionMajor === 4) && versionMinor === 2) {
+    return decryptStandardXlsx(encInfoBytes, pkgBytes, password);
+  }
+
+  // Agile Encryption (version 4.4)
   if (versionMajor !== 4 || versionMinor !== 4) {
     throw new Error(
       `Modo de criptografia da planilha (versão ${versionMajor}.${versionMinor}) não é suportado no navegador.`
@@ -364,7 +515,6 @@ export async function decryptXlsx(buffer: ArrayBuffer, password: string): Promis
     await aesCbcDecryptNoPad(keyValueKey, iv, encryptedKey.encryptedKeyValue)
   ).subarray(0, keyData.keyBits / 8);
 
-  const pkgBytes = new Uint8Array(encPkgEntry.content);
   const pkgView = new DataView(pkgBytes.buffer, pkgBytes.byteOffset, pkgBytes.byteLength);
   const lowSize = pkgView.getUint32(0, true);
   const highSize = pkgView.getUint32(4, true);
