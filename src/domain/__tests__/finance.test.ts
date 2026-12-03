@@ -1,3 +1,5 @@
+import { Money } from '../value-objects/Money';
+import { formatDateBR, getLocalTodayISO } from '../value-objects/LocalDate';
 import { describe, it, expect } from 'vitest';
 import * as XLSX from 'xlsx';
 import CFB from 'cfb';
@@ -445,9 +447,8 @@ async function encryptXlsxStandard42ForTest(plainXlsx: Uint8Array, password: str
   const b1 = new Uint8Array(64).fill(0x36);
   const b2 = new Uint8Array(64).fill(0x5c);
   for (let i = 0; i < block0.length; i++) {
-    const byte = block0[i]!;
-    b1[i] = (b1[i] ?? 0) ^ byte;
-    b2[i] = (b2[i] ?? 0) ^ byte;
+    b1[i] ^= block0[i]!;
+    b2[i] ^= block0[i]!;
   }
   const derivedKey = concatU8(await sha1(b1), await sha1(b2)).subarray(0, 16);
 
@@ -514,5 +515,22 @@ describe('XlsxDecryptor Standard Encryption (4.2 - BTG)', () => {
     expect(parsed.items).toHaveLength(1);
     expect(parsed.items[0]?.description).toBe('Restaurante BTG');
     expect(parsed.items[0]?.amountCents).toBe(22000);
+  });
+});
+
+describe('Money & LocalDate', () => {
+  it('interpreta valores monetários em formato brasileiro e ponto decimal sem multiplicar por 100', () => {
+    expect(Money.parseBRL('R$ 1.250,50').cents).toBe(125050);
+    expect(Money.parseBRL('150.50').cents).toBe(15050);
+    expect(Money.parseBRL('1.500').cents).toBe(150000);
+    expect(Money.parseBRL('-89,90').cents).toBe(-8990);
+    expect(Money.tryParseBRL('abc')).toBeNull();
+    expect(Money.fromCents(125050).formatInputBRL()).toBe('1.250,50');
+  });
+
+  it('formata datas ISO locais e padrão brasileiro DD/MM/YYYY corretamente', () => {
+    const sampleDate = new Date(2026, 11, 3, 23, 30, 0); // 03/12/2026 23:30 local
+    expect(getLocalTodayISO(sampleDate)).toBe('2026-12-03');
+    expect(formatDateBR('2026-12-03')).toBe('03/12/2026');
   });
 });

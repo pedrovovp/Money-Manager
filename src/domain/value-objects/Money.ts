@@ -15,18 +15,43 @@ export class Money {
 
   static parseBRL(raw: string | number): Money {
     if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) {
+        throw new Error(`Valor monetário inválido: "${raw}"`);
+      }
       return Money.fromDecimal(raw);
     }
-    const cleaned = raw
-      .replace(/R\$/g, '')
-      .replace(/\s/g, '')
-      .replace(/\./g, '')
-      .replace(',', '.');
-    const parsed = Number.parseFloat(cleaned);
-    if (Number.isNaN(parsed)) {
+
+    const stripped = raw.replace(/R\$/gi, '').replace(/\s/g, '').trim();
+    if (!stripped) {
+      throw new Error(`Valor monetário inválido: "${raw}"`);
+    }
+
+    let normalized = stripped;
+    if (stripped.includes(',')) {
+      normalized = stripped.replace(/\./g, '').replace(',', '.');
+    } else if (/^-?\d+\.\d{1,2}$/.test(stripped)) {
+      normalized = stripped;
+    } else {
+      normalized = stripped.replace(/\./g, '');
+    }
+
+    if (!/^-?\d+(?:\.\d+)?$/.test(normalized)) {
+      throw new Error(`Valor monetário inválido: "${raw}"`);
+    }
+
+    const parsed = Number.parseFloat(normalized);
+    if (!Number.isFinite(parsed)) {
       throw new Error(`Valor monetário inválido: "${raw}"`);
     }
     return Money.fromDecimal(parsed);
+  }
+
+  static tryParseBRL(raw: string | number): Money | null {
+    try {
+      return Money.parseBRL(raw);
+    } catch {
+      return null;
+    }
   }
 
   static zero(): Money {
@@ -53,6 +78,13 @@ export class Money {
     return new Intl.NumberFormat('pt-BR', {
       style: 'currency',
       currency: 'BRL'
+    }).format(this.toDecimal());
+  }
+
+  formatInputBRL(): string {
+    return new Intl.NumberFormat('pt-BR', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
     }).format(this.toDecimal());
   }
 }

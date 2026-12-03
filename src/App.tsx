@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Route, Routes } from 'react-router-dom';
 import { Session } from '@supabase/supabase-js';
 import { supabase } from '@/infrastructure/supabase/client';
@@ -8,8 +8,13 @@ import {
   DraftTransaction,
   PaymentMethod,
   RecurringRule,
-  Transaction
+  Transaction,
+  TransactionKind,
+  TransactionStatus,
+  TransactionType
 } from '@/domain/entities/Transaction';
+import { RecurrenceEngine } from '@/domain/services/RecurrenceEngine';
+import { getLocalTodayISO } from '@/domain/value-objects/LocalDate';
 import { ParsedStatementResult } from '@/application/ports/StatementParser';
 import { exportTransactionsBackup } from '@/infrastructure/export/BackupExporter';
 import { LayoutShell } from '@/presentation/components/LayoutShell';
@@ -21,6 +26,59 @@ import { SummaryMatrixPage } from '@/presentation/pages/SummaryMatrixPage';
 import { ChartsPage } from '@/presentation/pages/ChartsPage';
 import { ImportPage } from '@/presentation/pages/ImportPage';
 import { SettingsPage } from '@/presentation/pages/SettingsPage';
+
+export interface TransactionUpdatePayload {
+  date: string;
+  type: TransactionType;
+  categoryId: string | null;
+  description: string;
+  paymentMethodId: string | null;
+  amountCents: number;
+  status: TransactionStatus;
+  kind: TransactionKind;
+  isRefund: boolean;
+}
+
+export interface CategoryPayload {
+  name: string;
+  defaultType: TransactionType;
+  color: string;
+}
+
+export interface RecurringRuleUpdatePayload {
+  description: string;
+  type: TransactionType;
+  categoryId: string | null;
+  paymentMethodId: string | null;
+  amountCents: number;
+  isEstimate: boolean;
+  frequency: 'mensal' | 'anual';
+  dayOfMonth: number;
+  monthOfYear?: number | null;
+}
+
+async function fetchAllTransactions(): Promise<Record<string, unknown>[]> {
+  const pageSize = 1000;
+  const allRows: Record<string, unknown>[] = [];
+  let from = 0;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('transactions')
+      .select('*')
+      .order('date', { ascending: false })
+      .range(from, from + pageSize - 1);
+
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+
+    allRows.push(...data);
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+
+  return allRows;
+}
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -43,17 +101,35 @@ export default function App() {
     return () => sub.subscription.unsubscribe();
   }, []);
 
-  const loadAllData = async () => {
+  const loadAllData = useCallback(async () => {
     if (!session?.user) return;
-    await supabase.rpc('seed_initial_catalogs');
+
     await supabase.rpc('generate_recurring_occurrences', { p_months_ahead: 12 });
 
-    const [catsRes, pmsRes, rulesRes, recRes, txsRes] = await Promise.all([
+    let [catsRes, pmsRes] = await Promise.all([
       supabase.from('categories').select('*').order('name'),
-      supabase.from('payment_methods').select('*').order('name'),
+      supabase.from('payment_methods').select('*').order('name')
+    ]);
+
+    // Executa o seed inicial apenas no primeiro acesso (catálogos vazios),
+    // evitando recriar categorias que o usuário removeu intencionalmente.
+    if (
+      catsRes.data &&
+      pmsRes.data &&
+      catsRes.data.length === 0 &&
+      pmsRes.data.length === 0
+    ) {
+      await supabase.rpc('seed_initial_catalogs');
+      [catsRes, pmsRes] = await Promise.all([
+        supabase.from('categories').select('*').order('name'),
+        supabase.from('payment_methods').select('*').order('name')
+      ]);
+    }
+
+    const [rulesRes, recRes, rawTxs] = await Promise.all([
       supabase.from('category_rules').select('*').order('priority'),
       supabase.from('recurring_rules').select('*').order('description'),
-      supabase.from('transactions').select('*').order('date', { ascending: false })
+      fetchAllTransactions()
     ]);
 
     if (catsRes.data) {
@@ -106,41 +182,39 @@ export default function App() {
         }))
       );
     }
-    if (txsRes.data) {
-      setTransactions(
-        txsRes.data.map((t) => ({
-          id: t.id,
-          date: t.date,
-          type: t.type,
-          categoryId: t.category_id,
-          description: t.description,
-          paymentMethodId: t.payment_method_id,
-          amountCents: Number(t.amount_cents),
-          status: t.status,
-          kind: t.kind,
-          isRefund: t.is_refund,
-          source: t.source,
-          cardFinal: t.card_final,
-          statementRef: t.statement_ref,
-          installmentCurrent: t.installment_current,
-          installmentTotal: t.installment_total,
-          originalPurchaseDate: t.original_purchase_date,
-          authorizationCode: t.authorization_code,
-          externalKey: t.external_key,
-          importBatchId: t.import_batch_id,
-          recurringRuleId: t.recurring_rule_id,
-          recurrenceMonth: t.recurrence_month,
-          isModified: t.is_modified
-        }))
-      );
-    }
-  };
+    setTransactions(
+      rawTxs.map((t) => ({
+        id: String(t.id),
+        date: String(t.date),
+        type: t.type as TransactionType,
+        categoryId: (t.category_id as string | null) ?? null,
+        description: String(t.description),
+        paymentMethodId: (t.payment_method_id as string | null) ?? null,
+        amountCents: Number(t.amount_cents),
+        status: t.status as TransactionStatus,
+        kind: t.kind as TransactionKind,
+        isRefund: Boolean(t.is_refund),
+        source: t.source as Transaction['source'],
+        cardFinal: (t.card_final as string | null) ?? null,
+        statementRef: (t.statement_ref as string | null) ?? null,
+        installmentCurrent: (t.installment_current as number | null) ?? null,
+        installmentTotal: (t.installment_total as number | null) ?? null,
+        originalPurchaseDate: (t.original_purchase_date as string | null) ?? null,
+        authorizationCode: (t.authorization_code as string | null) ?? null,
+        externalKey: (t.external_key as string | null) ?? null,
+        importBatchId: (t.import_batch_id as string | null) ?? null,
+        recurringRuleId: (t.recurring_rule_id as string | null) ?? null,
+        recurrenceMonth: (t.recurrence_month as string | null) ?? null,
+        isModified: Boolean(t.is_modified)
+      }))
+    );
+  }, [session?.user]);
 
   useEffect(() => {
     if (session?.user) {
       void loadAllData();
     }
-  }, [session?.user?.id]);
+  }, [session?.user, loadAllData]);
 
   if (!authChecked) {
     return <div className="min-h-screen flex items-center justify-center text-sm">Carregando...</div>;
@@ -169,18 +243,42 @@ export default function App() {
       source: payload.source,
       is_modified: false
     });
-    if (error) throw error;
+    if (error) throw new Error(error.message);
+    await loadAllData();
+  };
+
+  const handleUpdateTransaction = async (id: string, payload: TransactionUpdatePayload) => {
+    const { error } = await supabase
+      .from('transactions')
+      .update({
+        date: payload.date,
+        type: payload.type,
+        category_id: payload.categoryId,
+        description: payload.description,
+        payment_method_id: payload.paymentMethodId,
+        amount_cents: payload.amountCents,
+        status: payload.status,
+        kind: payload.kind,
+        is_refund: payload.isRefund,
+        is_modified: true,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', id);
+    if (error) throw new Error(error.message);
     await loadAllData();
   };
 
   const handleConfirmPredicted = async (id: string, adjustedAmountCents?: number) => {
-    const patch: Record<string, unknown> = { status: 'realizado' };
+    const patch: Record<string, unknown> = {
+      status: 'realizado',
+      updated_at: new Date().toISOString()
+    };
     if (adjustedAmountCents !== undefined) {
       patch.amount_cents = adjustedAmountCents;
       patch.is_modified = true;
     }
     const { error } = await supabase.from('transactions').update(patch).eq('id', id);
-    if (error) throw error;
+    if (error) throw new Error(error.message);
     await loadAllData();
   };
 
@@ -188,15 +286,81 @@ export default function App() {
     const nextStatus = tx.status === 'realizado' ? 'previsto' : 'realizado';
     const { error } = await supabase
       .from('transactions')
-      .update({ status: nextStatus, is_modified: true })
+      .update({
+        status: nextStatus,
+        is_modified: true,
+        updated_at: new Date().toISOString()
+      })
       .eq('id', tx.id);
-    if (error) throw error;
+    if (error) throw new Error(error.message);
     await loadAllData();
   };
 
   const handleBulkDelete = async (ids: string[]) => {
+    if (ids.length === 0) return;
     const { error } = await supabase.from('transactions').delete().in('id', ids);
-    if (error) throw error;
+    if (error) throw new Error(error.message);
+    await loadAllData();
+  };
+
+  const handleAddCategory = async (payload: CategoryPayload) => {
+    const { error } = await supabase.from('categories').insert({
+      user_id: userId,
+      name: payload.name,
+      default_type: payload.defaultType,
+      color: payload.color,
+      active: true
+    });
+    if (error) {
+      if (error.code === '23505') {
+        throw new Error(`Já existe uma categoria chamada "${payload.name}".`);
+      }
+      throw new Error(error.message);
+    }
+    await loadAllData();
+  };
+
+  const handleUpdateCategory = async (id: string, payload: CategoryPayload) => {
+    const { error } = await supabase
+      .from('categories')
+      .update({
+        name: payload.name,
+        default_type: payload.defaultType,
+        color: payload.color
+      })
+      .eq('id', id);
+    if (error) {
+      if (error.code === '23505') {
+        throw new Error(`Já existe outra categoria chamada "${payload.name}".`);
+      }
+      throw new Error(error.message);
+    }
+    await loadAllData();
+  };
+
+  const handleDeleteCategory = async (id: string) => {
+    const { error } = await supabase.from('categories').delete().eq('id', id);
+    if (error) throw new Error(error.message);
+    await loadAllData();
+  };
+
+  const handleRestoreDefaultCatalogs = async () => {
+    const { error } = await supabase.rpc('seed_initial_catalogs');
+    if (error) throw new Error(error.message);
+    await loadAllData();
+  };
+
+  const handleAddCategoryRule = async (keyword: string, categoryId: string) => {
+    const { error } = await supabase
+      .from('category_rules')
+      .insert({ user_id: userId, keyword, category_id: categoryId });
+    if (error) throw new Error(error.message);
+    await loadAllData();
+  };
+
+  const handleDeleteCategoryRule = async (id: string) => {
+    const { error } = await supabase.from('category_rules').delete().eq('id', id);
+    if (error) throw new Error(error.message);
     await loadAllData();
   };
 
@@ -216,7 +380,72 @@ export default function App() {
       end_date: rule.endDate ?? null,
       active: rule.active
     });
-    if (error) throw error;
+    if (error) throw new Error(error.message);
+    await loadAllData();
+  };
+
+  const handleUpdateRule = async (
+    id: string,
+    patch: RecurringRuleUpdatePayload,
+    propagateFuture: boolean
+  ) => {
+    const { error } = await supabase
+      .from('recurring_rules')
+      .update({
+        description: patch.description,
+        type: patch.type,
+        category_id: patch.categoryId,
+        payment_method_id: patch.paymentMethodId,
+        amount_cents: patch.amountCents,
+        is_estimate: patch.isEstimate,
+        frequency: patch.frequency,
+        day_of_month: patch.dayOfMonth,
+        month_of_year: patch.frequency === 'anual' ? (patch.monthOfYear ?? null) : null,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', id);
+    if (error) throw new Error(error.message);
+
+    if (propagateFuture) {
+      const todayISO = getLocalTodayISO();
+      const safeToUpdate = RecurrenceEngine.findSafeFutureOccurrencesToUpdate(
+        id,
+        transactions,
+        todayISO
+      );
+      if (safeToUpdate.length > 0) {
+        const idsToUpdate = safeToUpdate.map((t) => t.id);
+        const { error: occErr } = await supabase
+          .from('transactions')
+          .update({
+            description: patch.description,
+            type: patch.type,
+            category_id: patch.categoryId,
+            payment_method_id: patch.paymentMethodId,
+            amount_cents: patch.amountCents,
+            updated_at: new Date().toISOString()
+          })
+          .in('id', idsToUpdate);
+        if (occErr) throw new Error(occErr.message);
+      }
+    }
+
+    await loadAllData();
+  };
+
+  const handleDeleteRule = async (id: string, removeFuturePredicted: boolean) => {
+    if (removeFuturePredicted) {
+      const todayISO = getLocalTodayISO();
+      await supabase
+        .from('transactions')
+        .delete()
+        .eq('recurring_rule_id', id)
+        .eq('status', 'previsto')
+        .eq('is_modified', false)
+        .gte('date', todayISO);
+    }
+    const { error } = await supabase.from('recurring_rules').delete().eq('id', id);
+    if (error) throw new Error(error.message);
     await loadAllData();
   };
 
@@ -224,11 +453,11 @@ export default function App() {
     const nextActive = !rule.active;
     const { error } = await supabase
       .from('recurring_rules')
-      .update({ active: nextActive })
+      .update({ active: nextActive, updated_at: new Date().toISOString() })
       .eq('id', rule.id);
-    if (error) throw error;
+    if (error) throw new Error(error.message);
     if (!nextActive) {
-      const todayISO = new Date().toISOString().slice(0, 10);
+      const todayISO = getLocalTodayISO();
       await supabase
         .from('transactions')
         .delete()
@@ -241,12 +470,12 @@ export default function App() {
   };
 
   const handleCreateSuggestedRules = async () => {
-    const todayISO = new Date().toISOString().slice(0, 10);
+    const todayISO = getLocalTodayISO();
     const housingCat = categories.find((c) => c.name.includes('Moradia'))?.id ?? null;
     const internetCat = categories.find((c) => c.name.includes('Internet'))?.id ?? null;
     const energyCat = categories.find((c) => c.name.includes('Energia'))?.id ?? null;
 
-    await supabase.from('recurring_rules').insert([
+    const { error } = await supabase.from('recurring_rules').insert([
       {
         user_id: userId,
         description: 'Aluguel',
@@ -287,6 +516,7 @@ export default function App() {
         active: true
       }
     ]);
+    if (error) throw new Error(error.message);
     await loadAllData();
   };
 
@@ -321,7 +551,7 @@ export default function App() {
           'Permissão negada na tabela import_batches (erro 42501). Execute o script de permissões GRANT no SQL Editor do Supabase.'
         );
       }
-      throw batchError;
+      throw new Error(batchError.message);
     }
 
     for (const item of editedItems) {
@@ -331,13 +561,16 @@ export default function App() {
           .update({
             status: 'realizado',
             date: item.date,
+            description: item.description,
+            type: item.type,
             amount_cents: item.amountCents,
             category_id: item.categoryId,
             import_batch_id: batch.id,
-            is_modified: true
+            is_modified: true,
+            updated_at: new Date().toISOString()
           })
           .eq('id', item.matchedPredictedId);
-        if (updErr) throw updErr;
+        if (updErr) throw new Error(updErr.message);
       } else {
         const { error: insErr } = await supabase.from('transactions').upsert(
           {
@@ -364,7 +597,7 @@ export default function App() {
           },
           { onConflict: 'user_id,external_key', ignoreDuplicates: true }
         );
-        if (insErr) throw insErr;
+        if (insErr) throw new Error(insErr.message);
       }
     }
 
@@ -387,6 +620,7 @@ export default function App() {
             <HomePage
               transactions={transactions}
               categories={categories}
+              recurringRules={recurringRules}
               onConfirmPredicted={handleConfirmPredicted}
             />
           }
@@ -399,6 +633,7 @@ export default function App() {
               categories={categories}
               paymentMethods={paymentMethods}
               onCreate={handleCreateTransaction}
+              onUpdate={handleUpdateTransaction}
               onToggleStatus={handleToggleStatus}
               onBulkDelete={handleBulkDelete}
             />
@@ -412,6 +647,8 @@ export default function App() {
               categories={categories}
               paymentMethods={paymentMethods}
               onCreateRule={handleCreateRule}
+              onUpdateRule={handleUpdateRule}
+              onDeleteRule={handleDeleteRule}
               onToggleRuleActive={handleToggleRuleActive}
               onCreateSuggestedRules={handleCreateSuggestedRules}
             />
@@ -442,20 +679,16 @@ export default function App() {
           element={
             <SettingsPage
               categories={categories}
+              transactions={transactions}
+              recurringRules={recurringRules}
               paymentMethods={paymentMethods}
               categoryRules={categoryRules}
-              onAddCategory={async (name, defaultType) => {
-                await supabase
-                  .from('categories')
-                  .insert({ user_id: userId, name, default_type: defaultType });
-                await loadAllData();
-              }}
-              onAddCategoryRule={async (keyword, categoryId) => {
-                await supabase
-                  .from('category_rules')
-                  .insert({ user_id: userId, keyword, category_id: categoryId });
-                await loadAllData();
-              }}
+              onAddCategory={handleAddCategory}
+              onUpdateCategory={handleUpdateCategory}
+              onDeleteCategory={handleDeleteCategory}
+              onRestoreDefaultCatalogs={handleRestoreDefaultCatalogs}
+              onAddCategoryRule={handleAddCategoryRule}
+              onDeleteCategoryRule={handleDeleteCategoryRule}
             />
           }
         />

@@ -331,9 +331,9 @@ async function decryptStandardXlsx(
   const buf1 = new Uint8Array(64).fill(0x36);
   const buf2 = new Uint8Array(64).fill(0x5c);
   for (let i = 0; i < block0Hash.length; i++) {
-    const byte = block0Hash[i]!;
-    buf1[i] = (buf1[i] ?? 0) ^ byte;
-    buf2[i] = (buf2[i] ?? 0) ^ byte;
+    const hashByte = block0Hash[i] ?? 0;
+    buf1[i] = (buf1[i] ?? 0) ^ hashByte;
+    buf2[i] = (buf2[i] ?? 0) ^ hashByte;
   }
   const x1 = sha1Sync(buf1);
   const x2 = sha1Sync(buf2);

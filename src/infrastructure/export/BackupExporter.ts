@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import { Category, PaymentMethod, Transaction } from '@/domain/entities/Transaction';
 import { Money } from '@/domain/value-objects/Money';
+import { getLocalTodayISO } from '@/domain/value-objects/LocalDate';
 
 export function exportTransactionsBackup(
   transactions: Transaction[],
@@ -34,7 +35,7 @@ export function exportTransactionsBackup(
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Lançamentos');
 
-  const stamp = new Date().toISOString().slice(0, 10);
+  const stamp = getLocalTodayISO();
   if (format === 'csv') {
     XLSX.writeFile(wb, `backup-controle-financeiro-${stamp}.csv`, { bookType: 'csv' });
   } else {

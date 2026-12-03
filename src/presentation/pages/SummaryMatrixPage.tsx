@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Category, Transaction, TransactionType } from '@/domain/entities/Transaction';
 import { Money } from '@/domain/value-objects/Money';
 import { YearMonth } from '@/domain/value-objects/YearMonth';
@@ -8,27 +8,52 @@ interface SummaryMatrixPageProps {
   categories: Category[];
 }
 
-const GROUPS: TransactionType[] = ['Entrada', 'Despesa Fixa', 'Despesa Variável'];
+const GROUPS: TransactionType[] = [
+  'Entrada',
+  'Despesa Fixa',
+  'Despesa Variável',
+  'Investimento / Aporte'
+];
 
 export const SummaryMatrixPage: React.FC<SummaryMatrixPageProps> = ({
   transactions,
   categories
 }) => {
-  const [year, setYear] = useState<number>(() => new Date().getFullYear());
+  const currentYear = new Date().getFullYear();
+  const [year, setYear] = useState<number>(currentYear);
   const [includePredicted, setIncludePredicted] = useState(true);
 
-  const months = Array.from({ length: 12 }, (_, idx) =>
-    YearMonth.fromString(`${year}-${String(idx + 1).padStart(2, '0')}`)
+  const availableYears = useMemo(() => {
+    const yearSet = new Set<number>([currentYear - 1, currentYear, currentYear + 1]);
+    for (const tx of transactions) {
+      const y = Number(tx.date.slice(0, 4));
+      if (Number.isFinite(y) && y > 2000 && y < 2100) {
+        yearSet.add(y);
+      }
+    }
+    return Array.from(yearSet).sort((a, b) => a - b);
+  }, [transactions, currentYear]);
+
+  const months = useMemo(
+    () =>
+      Array.from({ length: 12 }, (_, idx) =>
+        YearMonth.fromString(`${year}-${String(idx + 1).padStart(2, '0')}`)
+      ),
+    [year]
   );
 
-  const validTxs = transactions.filter((tx) => {
-    if (!tx.date.startsWith(String(year))) return false;
-    if (tx.kind === 'transfer' || tx.status === 'ignorado') return false;
-    if (!includePredicted && tx.status !== 'realizado') return false;
-    return true;
-  });
+  const validTxs = useMemo(
+    () =>
+      transactions.filter((tx) => {
+        if (!tx.date.startsWith(String(year))) return false;
+        if (tx.kind === 'transfer' || tx.status === 'ignorado') return false;
+        if (!includePredicted && tx.status !== 'realizado') return false;
+        return true;
+      }),
+    [transactions, year, includePredicted]
+  );
 
-  const getCellCents = (catId: string, groupType: TransactionType, ymStr: string): number => {
+  const getCellCents = (catId: string | null, groupType: TransactionType, ymStr: string): number => {
     return validTxs
       .filter(
         (tx) =>
@@ -69,7 +94,7 @@ export const SummaryMatrixPage: React.FC<SummaryMatrixPageProps> = ({
             onChange={(e) => setYear(Number(e.target.value))}
             className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-medium"
           >
-            {[year - 1, year, year + 1].map((y) => (
+            {availableYears.map((y) => (
               <option key={y} value={y}>
                 {y}
               </option>
@@ -116,6 +141,11 @@ export const SummaryMatrixPage: React.FC<SummaryMatrixPageProps> = ({
           <tbody className="divide-y divide-slate-100">
             {GROUPS.map((group) => {
               const groupCats = categories.filter((c) => c.defaultType === group);
+              const uncategorizedValues = months.map((m) =>
+                getCellCents(null, group, m.toString())
+              );
+              const hasUncategorized = uncategorizedValues.some((v) => v !== 0);
+
               return (
                 <React.Fragment key={group}>
                   <tr className="bg-slate-100 font-bold text-slate-800">
@@ -131,7 +161,13 @@ export const SummaryMatrixPage: React.FC<SummaryMatrixPageProps> = ({
                     return (
                       <tr key={cat.id} className="hover:bg-slate-50">
                         <td className="p-2.5 font-medium text-slate-800 sticky left-0 bg-white">
-                          {cat.name}
+                          <span className="inline-flex items-center gap-1.5">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: cat.color }}
+                            />
+                            {cat.name}
+                          </span>
                         </td>
                         {rowValues.map((cents, i) => (
                           <td key={i} className="p-2.5 text-right text-slate-600">
@@ -147,6 +183,28 @@ export const SummaryMatrixPage: React.FC<SummaryMatrixPageProps> = ({
                       </tr>
                     );
                   })}
+                  {hasUncategorized && (() => {
+                    const rowTotal = uncategorizedValues.reduce((a, b) => a + b, 0);
+                    const rowAvg = Math.round(rowTotal / 12);
+                    return (
+                      <tr className="hover:bg-slate-50">
+                        <td className="p-2.5 font-medium text-slate-500 italic sticky left-0 bg-white">
+                          Sem categoria
+                        </td>
+                        {uncategorizedValues.map((cents, i) => (
+                          <td key={i} className="p-2.5 text-right text-slate-500">
+                            {cents !== 0 ? Money.fromCents(cents).formatBRL() : '—'}
+                          </td>
+                        ))}
+                        <td className="p-2.5 text-right font-semibold text-slate-700 bg-slate-50">
+                          {Money.fromCents(rowTotal).formatBRL()}
+                        </td>
+                        <td className="p-2.5 text-right text-slate-500 bg-slate-50">
+                          {Money.fromCents(rowAvg).formatBRL()}
+                        </td>
+                      </tr>
+                    );
+                  })()}
                 </React.Fragment>
               );
             })}
