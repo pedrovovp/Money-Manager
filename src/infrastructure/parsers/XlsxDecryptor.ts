@@ -361,8 +361,8 @@ async function decryptStandardXlsx(
 }
 
 function getXmlTagAttrs(xml: string, tagName: string): Record<string, string> {
-  const escaped = tagName.replace(/[.*+?^${}()|[\]\]/g, '\$&');
-  const tagMatch = new RegExp(`<${escaped}\b([^>]*)/?>`).exec(xml);
+  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tagMatch = new RegExp(`<${escaped}\\b([^>]*)/?>`).exec(xml);
   if (!tagMatch?.[1]) {
     throw new Error(`Metadados de criptografia ausentes (<${tagName}>).`);
   }
