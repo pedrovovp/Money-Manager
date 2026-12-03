@@ -1,11 +1,17 @@
 import React, { useState } from 'react';
 import { UploadCloud, CheckCircle2, AlertTriangle } from 'lucide-react';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { Category, CategoryRule, DraftTransaction, Transaction } from '@/domain/entities/Transaction';
 import { ImportStatementUseCase } from '@/application/use-cases/ImportStatementUseCase';
 import { ParsedStatementResult } from '@/application/ports/StatementParser';
 import { BtgFaturaXlsxParser } from '@/infrastructure/parsers/BtgFaturaXlsxParser';
+import { BtgExtratoPdfParser } from '@/infrastructure/parsers/BtgExtratoPdfParser';
+import { SofisaFaturaPdfParser } from '@/infrastructure/parsers/SofisaFaturaPdfParser';
 import { computeSha256Hex } from '@/infrastructure/export/BackupExporter';
 import { Money } from '@/domain/value-objects/Money';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface ImportPageProps {
   categories: Category[];
@@ -20,7 +26,42 @@ interface ImportPageProps {
   ) => Promise<void>;
 }
 
-const useCase = new ImportStatementUseCase([new BtgFaturaXlsxParser()]);
+const useCase = new ImportStatementUseCase([
+  new BtgFaturaXlsxParser(),
+  new BtgExtratoPdfParser(),
+  new SofisaFaturaPdfParser()
+]);
+
+async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
+  const pdf = await loadingTask.promise;
+  const pageTexts: string[] = [];
+
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const content = await page.getTextContent();
+    const items = content.items as Array<{ str?: string; transform?: number[] }>;
+    let lastY: number | null = null;
+    let line = '';
+    const lines: string[] = [];
+
+    for (const item of items) {
+      const text = item.str ?? '';
+      const y = item.transform?.[5] ?? null;
+      if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+        if (line.trim()) lines.push(line.trim());
+        line = text;
+      } else {
+        line += (line && text ? ' ' : '') + text;
+      }
+      if (y !== null) lastY = y;
+    }
+    if (line.trim()) lines.push(line.trim());
+    pageTexts.push(lines.join('\n'));
+  }
+
+  return pageTexts.join('\n');
+}
 
 export const ImportPage: React.FC<ImportPageProps> = ({
   categories,
@@ -45,9 +86,13 @@ export const ImportPage: React.FC<ImportPageProps> = ({
       const buffer = await file.arrayBuffer();
       const hash = await computeSha256Hex(buffer);
       const predicted = existingTransactions.filter((t) => t.status === 'previsto');
+      const rawContent: unknown = /\.pdf$/i.test(file.name)
+        ? await extractPdfText(buffer)
+        : buffer;
+
       const result = useCase.detectAndParse(
         file.name,
-        buffer,
+        rawContent,
         categoryRules,
         predicted,
         defaultCardPaymentMethodId
@@ -103,14 +148,13 @@ export const ImportPage: React.FC<ImportPageProps> = ({
         </p>
       </div>
 
-      {/* Área de envio */}
       <label className="flex flex-col items-center justify-center p-8 border-2 border-dashed border-slate-300 rounded-2xl bg-white hover:border-emerald-500 cursor-pointer transition">
         <UploadCloud className="w-10 h-10 text-emerald-600 mb-2" />
         <span className="text-sm font-semibold text-slate-800">
           Selecione o arquivo (.xlsx, .csv ou .pdf)
         </span>
         <span className="text-xs text-slate-400 mt-1">
-          Parser ativo: Fatura Cartão BTG (.xlsx) · Demais bancos prontos para plugar
+          Parsers ativos: Fatura BTG (.xlsx), Extrato BTG (.pdf) e Fatura Sofisa (.pdf)
         </span>
         <input type="file" accept=".xlsx,.xls,.csv,.pdf" onChange={handleFileUpload} className="hidden" />
       </label>
@@ -127,7 +171,8 @@ export const ImportPage: React.FC<ImportPageProps> = ({
           <div className="bg-white p-4 rounded-2xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
               <p className="text-sm font-bold text-slate-900">
-                {parsedResult.bank} — {parsedResult.documentType} ({parsedResult.statementRef})
+                {parsedResult.bank} — {parsedResult.documentType}{' '}
+                {parsedResult.statementRef ? `(${parsedResult.statementRef})` : ''}
               </p>
               <p className="text-xs text-slate-500">
                 Total lido:{' '}

@@ -1,4 +1,4 @@
-name: Supabase Keep-Alive Ping
+name: Supabase Keepalive
 
 on:
   schedule:
@@ -9,8 +9,7 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Supabase REST health
+      - name: Ping Supabase REST endpoint
         run: |
-          curl -fsS "${{ secrets.VITE_SUPABASE_URL }}/rest/v1/categories?select=id&limit=1" \
-            -H "apikey: ${{ secrets.VITE_SUPABASE_ANON_KEY }}" \
-            -H "Authorization: Bearer ${{ secrets.VITE_SUPABASE_ANON_KEY }}" > /dev/null
+          curl -fsS "${{ secrets.VITE_SUPABASE_URL }}/rest/v1/" \
+            -H "apikey: ${{ secrets.VITE_SUPABASE_ANON_KEY }}" >/dev/null
