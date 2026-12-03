@@ -1,0 +1,21 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Personal financial statements & exports (never commit)
+*.xlsx
+*.xls
+*.pdf
+*.csv
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db

@@ -3,15 +3,29 @@ import { StatementParser, ParsedStatementResult } from '@/application/ports/Stat
 import { DraftTransaction } from '@/domain/entities/Transaction';
 import { Money } from '@/domain/value-objects/Money';
 import { YearMonth } from '@/domain/value-objects/YearMonth';
+import { isEncryptedXlsx, XlsxPasswordError } from './XlsxDecryptor';
 
 function normalizeCell(val: unknown): string {
   if (val === null || val === undefined) return '';
   return String(val).trim();
 }
 
+function formatLocalDateISO(date: Date): string {
+  // Round to nearest second to neutralize SheetJS floating-point 1ms underflow.
+  const rounded = new Date(Math.round(date.getTime() / 1000) * 1000);
+  const year = rounded.getFullYear();
+  const month = String(rounded.getMonth() + 1).padStart(2, '0');
+  const day = String(rounded.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 function parseExcelDate(val: unknown): string {
   if (val instanceof Date && !Number.isNaN(val.getTime())) {
-    return val.toISOString().slice(0, 10);
+    return formatLocalDateISO(val);
+  }
+  if (typeof val === 'number' && Number.isFinite(val) && val > 59) {
+    const utcMs = Date.UTC(1899, 11, 30) + Math.floor(val) * 86400000;
+    return new Date(utcMs).toISOString().slice(0, 10);
   }
   const str = normalizeCell(val);
   if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
@@ -22,6 +36,16 @@ function parseExcelDate(val: unknown): string {
     return `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
   }
   throw new Error(`Data inválida na fatura BTG: "${str}"`);
+}
+
+function isBtgStatementSheet(rows: unknown[][]): boolean {
+  const flatText = rows.flat().map(normalizeCell).join(' | ');
+  return (
+    flatText.includes('Fatura Cartão de Crédito') &&
+    (flatText.includes('Total de compras e despesas') ||
+      flatText.includes('Total da Fatura') ||
+      flatText.includes('Pagamentos feitos pelo cliente'))
+  );
 }
 
 function extractInstallmentInfo(description: string): {
@@ -46,21 +70,26 @@ export class BtgFaturaXlsxParser implements StatementParser {
     if (!(rawContent instanceof ArrayBuffer)) return false;
     try {
       const wb = XLSX.read(rawContent, { type: 'array' });
-      const firstSheet = wb.Sheets[wb.SheetNames[0]!];
-      if (!firstSheet) return false;
-      const rows = XLSX.utils.sheet_to_json<unknown[]>(firstSheet, { header: 1 });
-      const flatText = rows
-        .slice(0, 35)
-        .flat()
-        .map(normalizeCell)
-        .join(' | ');
-      return (
-        flatText.includes('Fatura Cartão de Crédito') &&
-        flatText.includes('Total de compras e despesas')
-      );
+      return wb.SheetNames.some((sheetName) => {
+        const sheet = wb.Sheets[sheetName];
+        if (!sheet) return false;
+        const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1 });
+        return isBtgStatementSheet(rows);
+      });
     } catch {
       return false;
     }
+  }
+
+  checkUnreadableReason(fileName: string, rawContent: unknown): Error | null {
+    if (!/\.xlsx?$/i.test(fileName)) return null;
+    if (!(rawContent instanceof ArrayBuffer)) return null;
+    if (isEncryptedXlsx(rawContent)) {
+      return new XlsxPasswordError(
+        `A planilha "${fileName}" está protegida por senha. Informe a senha para desbloqueá-la antes da importação.`
+      );
+    }
+    return null;
   }
 
   parse(
@@ -73,12 +102,25 @@ export class BtgFaturaXlsxParser implements StatementParser {
     }
 
     const wb = XLSX.read(rawContent, { type: 'array', cellDates: true });
-    const sheet = wb.Sheets[wb.SheetNames[0]!];
-    if (!sheet) {
+    let sheetRows: unknown[][] | null = null;
+    for (const sheetName of wb.SheetNames) {
+      const candidateSheet = wb.Sheets[sheetName];
+      if (!candidateSheet) continue;
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(candidateSheet, { header: 1 });
+      if (isBtgStatementSheet(rows)) {
+        sheetRows = rows;
+        break;
+      }
+      if (!sheetRows) {
+        sheetRows = rows;
+      }
+    }
+
+    if (!sheetRows) {
       throw new Error(`Planilha vazia em "${fileName}".`);
     }
 
-    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1 });
+    const rows = sheetRows;
 
     // 1. Extrair competência ("Dezembro/2026") e "Total da Fatura" pelos rótulos
     let statementYm: YearMonth | null = null;
@@ -89,7 +131,12 @@ export class BtgFaturaXlsxParser implements StatementParser {
         const cell = normalizeCell(row[c]);
         if (cell === 'Fatura Cartão de Crédito') {
           for (let k = c + 1; k < row.length; k++) {
-            const candidate = normalizeCell(row[k]);
+            const rawVal = row[k];
+            if (rawVal instanceof Date && !Number.isNaN(rawVal.getTime())) {
+              statementYm = YearMonth.fromISODate(formatLocalDateISO(rawVal));
+              break;
+            }
+            const candidate = normalizeCell(rawVal);
             if (candidate.includes('/')) {
               statementYm = YearMonth.fromPortugueseHeader(candidate);
               break;

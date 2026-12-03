@@ -99,5 +99,6 @@ export interface DraftTransaction {
   originalPurchaseDate: string | null;
   authorizationCode: string | null;
   externalKey: string;
+  suggestedCategoryName?: string | null;
   matchedPredictedId?: string | null;
 }

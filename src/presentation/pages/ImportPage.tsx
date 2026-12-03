@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { UploadCloud, CheckCircle2, AlertTriangle } from 'lucide-react';
+import { UploadCloud, CheckCircle2, AlertTriangle, Lock, Eye, EyeOff } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { Category, CategoryRule, DraftTransaction, Transaction } from '@/domain/entities/Transaction';
@@ -8,6 +8,8 @@ import { ParsedStatementResult } from '@/application/ports/StatementParser';
 import { BtgFaturaXlsxParser } from '@/infrastructure/parsers/BtgFaturaXlsxParser';
 import { BtgExtratoPdfParser } from '@/infrastructure/parsers/BtgExtratoPdfParser';
 import { SofisaFaturaPdfParser } from '@/infrastructure/parsers/SofisaFaturaPdfParser';
+import { decryptXlsx, isEncryptedXlsx, XlsxPasswordError } from '@/infrastructure/parsers/XlsxDecryptor';
+import { extractPdfText, PdfPasswordError } from '@/infrastructure/parsers/PdfTextExtractor';
 import { computeSha256Hex } from '@/infrastructure/export/BackupExporter';
 import { Money } from '@/domain/value-objects/Money';
 
@@ -32,37 +34,6 @@ const useCase = new ImportStatementUseCase([
   new SofisaFaturaPdfParser()
 ]);
 
-async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
-  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
-  const pdf = await loadingTask.promise;
-  const pageTexts: string[] = [];
-
-  for (let p = 1; p <= pdf.numPages; p++) {
-    const page = await pdf.getPage(p);
-    const content = await page.getTextContent();
-    const items = content.items as Array<{ str?: string; transform?: number[] }>;
-    let lastY: number | null = null;
-    let line = '';
-    const lines: string[] = [];
-
-    for (const item of items) {
-      const text = item.str ?? '';
-      const y = item.transform?.[5] ?? null;
-      if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
-        if (line.trim()) lines.push(line.trim());
-        line = text;
-      } else {
-        line += (line && text ? ' ' : '') + text;
-      }
-      if (y !== null) lastY = y;
-    }
-    if (line.trim()) lines.push(line.trim());
-    pageTexts.push(lines.join('\n'));
-  }
-
-  return pageTexts.join('\n');
-}
-
 export const ImportPage: React.FC<ImportPageProps> = ({
   categories,
   categoryRules,
@@ -76,36 +47,111 @@ export const ImportPage: React.FC<ImportPageProps> = ({
   const [draftItems, setDraftItems] = useState<DraftTransaction[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pendingEncrypted, setPendingEncrypted] = useState<{
+    fileName: string;
+    fileHash: string;
+    buffer: ArrayBuffer;
+    kind: 'xlsx' | 'pdf';
+  } | null>(null);
+  const [uploadPassword, setUploadPassword] = useState('');
+  const [showUploadPassword, setShowUploadPassword] = useState(false);
+  const [unlockPassword, setUnlockPassword] = useState('');
+  const [showUnlockPassword, setShowUnlockPassword] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
+
+  const parseAndPreview = (name: string, hash: string, rawContent: unknown) => {
+    const predicted = existingTransactions.filter((t) => t.status === 'previsto');
+    const result = useCase.detectAndParse(
+      name,
+      rawContent,
+      categoryRules,
+      predicted,
+      defaultCardPaymentMethodId,
+      categories
+    );
+    setFileName(name);
+    setFileHash(hash);
+    setParsedResult(result);
+    setDraftItems(result.items);
+  };
+
+  const processDocument = async (
+    name: string,
+    hash: string,
+    buffer: ArrayBuffer,
+    kind: 'xlsx' | 'pdf',
+    password?: string
+  ): Promise<boolean> => {
+    try {
+      if (kind === 'pdf') {
+        const pdfText = await extractPdfText(buffer, password && password.length > 0 ? password : undefined);
+        parseAndPreview(name, hash, pdfText);
+        return true;
+      }
+
+      if (isEncryptedXlsx(buffer)) {
+        const decrypted = await decryptXlsx(buffer, password ?? '');
+        parseAndPreview(name, hash, decrypted);
+        return true;
+      }
+
+      parseAndPreview(name, hash, buffer);
+      return true;
+    } catch (err) {
+      if (err instanceof PdfPasswordError || err instanceof XlsxPasswordError) {
+        setParsedResult(null);
+        setDraftItems([]);
+        setPendingEncrypted({ fileName: name, fileHash: hash, buffer, kind });
+        if (password && password.length > 0) {
+          setErrorMsg(err.message);
+        }
+        return false;
+      }
+      throw err;
+    }
+  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setErrorMsg(null);
+    setPendingEncrypted(null);
+    setUnlockPassword('');
 
     try {
       const buffer = await file.arrayBuffer();
       const hash = await computeSha256Hex(buffer);
-      const predicted = existingTransactions.filter((t) => t.status === 'previsto');
-      const rawContent: unknown = /\.pdf$/i.test(file.name)
-        ? await extractPdfText(buffer)
-        : buffer;
-
-      const result = useCase.detectAndParse(
-        file.name,
-        rawContent,
-        categoryRules,
-        predicted,
-        defaultCardPaymentMethodId
-      );
-
-      setFileName(file.name);
-      setFileHash(hash);
-      setParsedResult(result);
-      setDraftItems(result.items);
+      const kind: 'xlsx' | 'pdf' = /\.pdf$/i.test(file.name) ? 'pdf' : 'xlsx';
+      await processDocument(file.name, hash, buffer, kind, uploadPassword);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Erro ao processar arquivo.');
       setParsedResult(null);
       setDraftItems([]);
+    }
+  };
+
+  const handleUnlockDocument = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingEncrypted) return;
+    setErrorMsg(null);
+    setUnlocking(true);
+    try {
+      const unlocked = await processDocument(
+        pendingEncrypted.fileName,
+        pendingEncrypted.fileHash,
+        pendingEncrypted.buffer,
+        pendingEncrypted.kind,
+        unlockPassword
+      );
+      if (unlocked) {
+        setPendingEncrypted(null);
+        setUnlockPassword('');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível desbloquear o documento.');
+    } finally {
+      setUnlocking(false);
     }
   };
 
@@ -158,6 +204,97 @@ export const ImportPage: React.FC<ImportPageProps> = ({
         </span>
         <input type="file" accept=".xlsx,.xls,.csv,.pdf" onChange={handleFileUpload} className="hidden" />
       </label>
+
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 flex flex-col sm:flex-row sm:items-center gap-3">
+        <div className="flex items-center gap-2 text-slate-700 shrink-0">
+          <Lock className="w-4 h-4 text-slate-500" />
+          <label htmlFor="doc-password-optional" className="text-xs font-semibold">
+            Senha do documento (opcional, se houver):
+          </label>
+        </div>
+        <div className="relative flex-1 max-w-sm">
+          <input
+            id="doc-password-optional"
+            type={showUploadPassword ? 'text' : 'password'}
+            value={uploadPassword}
+            onChange={(e) => setUploadPassword(e.target.value)}
+            placeholder="Deixe vazio se não tiver senha..."
+            autoComplete="off"
+            className="w-full rounded-xl border border-slate-300 px-3 py-1.5 pr-9 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          />
+          <button
+            type="button"
+            onClick={() => setShowUploadPassword((prev) => !prev)}
+            aria-label={showUploadPassword ? 'Ocultar senha' : 'Mostrar senha'}
+            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+          >
+            {showUploadPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+        <span className="text-[11px] text-slate-400">
+          Caso não informe agora e o .xlsx ou .pdf exija senha, ela será solicitada em seguida.
+        </span>
+      </div>
+
+      {pendingEncrypted && (
+        <form
+          onSubmit={handleUnlockDocument}
+          className="p-5 rounded-2xl bg-amber-50 border border-amber-200 space-y-3"
+        >
+          <div className="flex items-start gap-2.5 text-amber-900">
+            <Lock className="w-5 h-5 shrink-0 mt-0.5 text-amber-700" />
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold">
+                Documento protegido por senha: {pendingEncrypted.fileName}
+              </p>
+              <p className="text-xs text-amber-800">
+                Arquivos {pendingEncrypted.kind === 'pdf' ? 'PDF' : 'XLSX'} criptografados exigem
+                senha para leitura (em bancos como BTG/Sofisa, costuma ser os primeiros dígitos do
+                CPF). O desbloqueio ocorre 100% no seu navegador.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <div className="relative flex-1">
+              <input
+                type={showUnlockPassword ? 'text' : 'password'}
+                value={unlockPassword}
+                onChange={(e) => setUnlockPassword(e.target.value)}
+                placeholder="Digite a senha do documento..."
+                autoFocus
+                className="w-full rounded-xl border border-amber-300 bg-white px-3 py-2 pr-10 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowUnlockPassword((prev) => !prev)}
+                aria-label={showUnlockPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+              >
+                {showUnlockPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            <button
+              type="submit"
+              disabled={unlocking || !unlockPassword}
+              className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold disabled:opacity-50"
+            >
+              {unlocking ? 'Desbloqueando...' : 'Desbloquear e ler documento'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPendingEncrypted(null);
+                setUnlockPassword('');
+                setErrorMsg(null);
+              }}
+              className="px-3 py-2 rounded-xl border border-amber-300 text-amber-900 hover:bg-amber-100 text-sm font-medium"
+            >
+              Cancelar
+            </button>
+          </div>
+        </form>
+      )}
 
       {errorMsg && (
         <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-sm flex items-center gap-2">

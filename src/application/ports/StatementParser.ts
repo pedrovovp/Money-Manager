@@ -15,5 +15,6 @@ export interface StatementParser {
   readonly bankName: string;
   readonly documentLabel: string;
   supports(fileName: string, rawContent: unknown): boolean;
+  checkUnreadableReason?(fileName: string, rawContent: unknown): Error | null;
   parse(fileName: string, rawContent: unknown, defaultCardPaymentMethodId: string | null): ParsedStatementResult;
 }

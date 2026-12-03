@@ -1,4 +1,10 @@
-import { CategoryRule, DraftTransaction, Transaction } from '@/domain/entities/Transaction';
+import {
+  Category,
+  CategoryRule,
+  DraftTransaction,
+  Transaction
+} from '@/domain/entities/Transaction';
+import { CategoryMatcher } from '@/domain/services/CategoryMatcher';
 import { PredictedMatcher } from '@/domain/services/PredictedMatcher';
 import { ParsedStatementResult, StatementParser } from '../ports/StatementParser';
 
@@ -10,10 +16,15 @@ export class ImportStatementUseCase {
     rawContent: unknown,
     categoryRules: CategoryRule[],
     existingPredicted: Transaction[],
-    defaultCardPaymentMethodId: string | null
+    defaultCardPaymentMethodId: string | null,
+    categories: Category[] = []
   ): ParsedStatementResult {
     const parser = this.parsers.find((p) => p.supports(fileName, rawContent));
     if (!parser) {
+      for (const candidate of this.parsers) {
+        const reason = candidate.checkUnreadableReason?.(fileName, rawContent);
+        if (reason) throw reason;
+      }
       throw new Error(
         `Formato não reconhecido para "${fileName}". Bancos suportados atualmente: ${this.parsers
           .map((p) => `${p.bankName} (${p.documentLabel})`)
@@ -25,12 +36,11 @@ export class ImportStatementUseCase {
     const sortedRules = [...categoryRules].sort((a, b) => a.priority - b.priority);
 
     const enrichedItems: DraftTransaction[] = result.items.map((item) => {
-      const descLower = item.description.toLowerCase();
-      const matchedRule = sortedRules.find((r) => descLower.includes(r.keyword.toLowerCase()));
+      const resolved = CategoryMatcher.resolve(item, categories, sortedRules);
       const categorized: DraftTransaction = {
         ...item,
-        categoryId: matchedRule ? matchedRule.categoryId : item.categoryId,
-        type: matchedRule?.overrideType ?? item.type
+        categoryId: resolved.categoryId,
+        type: resolved.type
       };
 
       const predictedMatch = PredictedMatcher.suggestMatch(categorized, existingPredicted);
