@@ -24,4 +24,3 @@ Aplicação de controle financeiro pessoal construída em **React + Vite + TypeS
    - Cadastre `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` em **Settings → Secrets and variables → Actions** no repositório GitHub.
    - O workflow `.github/workflows/ci-deploy.yml` executa `lint`, `typecheck`, `test`, `build` e publica no GitHub Pages.
    - O workflow `.github/workflows/supabase-keepalive.yml` faz ping a cada 5 dias para evitar pausa por inatividade no plano gratuito.
-# Money-Manager
