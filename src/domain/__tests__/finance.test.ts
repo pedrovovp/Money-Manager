@@ -445,8 +445,9 @@ async function encryptXlsxStandard42ForTest(plainXlsx: Uint8Array, password: str
   const b1 = new Uint8Array(64).fill(0x36);
   const b2 = new Uint8Array(64).fill(0x5c);
   for (let i = 0; i < block0.length; i++) {
-    b1[i] ^= block0[i]!;
-    b2[i] ^= block0[i]!;
+    const byte = block0[i]!;
+    b1[i] = (b1[i] ?? 0) ^ byte;
+    b2[i] = (b2[i] ?? 0) ^ byte;
   }
   const derivedKey = concatU8(await sha1(b1), await sha1(b2)).subarray(0, 16);
 
